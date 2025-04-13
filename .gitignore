@@ -1,0 +1,9 @@
+**/vendor/
+pulumi/bazel-remote
+
+terraform/.terraform/
+terraform/.terraform.lock.hcl
+terraform/.terraform.tfstate*
+
+# Ignore local backend state files.
+terraform/terraform.tfstate*

@@ -2,20 +2,31 @@ provider "aws" {
   region = local.region
 }
 
+data "aws_partition" "current" {}
+data "aws_caller_identity" "current" {}
 data "aws_availability_zones" "available" {}
 
 locals {
-  region = "us-west-2"
-  name   = "bazel-remote"
+  region     = "us-west-2"
+  account_id = data.aws_caller_identity.current.account_id
+  partition  = data.aws_partition.current.partition
+
+  cluster_name = "bazel-remote"
 
   vpc_cidr = "10.0.0.0/16"
   azs      = slice(data.aws_availability_zones.available.names, 0, 3)
 
-  container_name = "bazel-remote"
+  container_name = "bazel_remote"
   container_port = 8080
 
+  configured_volume_name      = "bazel-remote-cache-ebs-volume"
+  bazel_remote_max_size       = "5"
+  provisioned_ebs_volume_size = 10
+
+  enable_alb_deletion_protection = false
+
   tags = {
-    Name = local.name
+    Name = local.cluster_name
   }
 }
 
@@ -26,7 +37,7 @@ locals {
 module "ecs_cluster" {
   source = "terraform-aws-modules/ecs/aws//modules/cluster"
 
-  cluster_name = local.name
+  cluster_name = local.cluster_name
 
   # Capacity provider
   fargate_capacity_providers = {
@@ -41,14 +52,79 @@ module "ecs_cluster" {
 }
 
 ################################################################################
-# Service
+# Task definition
 ################################################################################
 
-resource "aws_ecs_task_definition" "bazel-remote-task-def" {
-  family = "bazel-remote"
+data "aws_iam_policy_document" "task_exec_assume" {
+  statement {
+    sid     = "ECSTaskExecutionAssumeRole"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["ecs-tasks.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "task_exec" {
+  name_prefix = "task_exec"
+  description = "Task execution role for ${local.cluster_name}"
+
+  assume_role_policy    = data.aws_iam_policy_document.task_exec_assume.json
+  force_detach_policies = true
+
+  tags = local.tags
+}
+
+resource "aws_iam_role_policy_attachment" "task_exec" {
+  role       = aws_iam_role.task_exec.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+data "aws_iam_policy_document" "tasks_assume_role" {
+  statement {
+    sid     = "ECSTasksAssumeRole"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["ecs-tasks.amazonaws.com"]
+    }
+
+    # https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html#create_task_iam_policy_and_role
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = ["arn:${local.partition}:ecs:${local.region}:${local.account_id}:*"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "tasks" {
+  name_prefix = "task-role"
+  description = "Task role for ${local.cluster_name}"
+
+  assume_role_policy    = data.aws_iam_policy_document.tasks_assume_role.json
+  force_detach_policies = true
+
+  tags = local.tags
+}
+
+resource "aws_ecs_task_definition" "bazel_remote_task_def" {
+  family = "bazel_remote"
+  cpu    = 1024
+  memory = 2048
+
   container_definitions = jsonencode([
     {
-      name      = "fluent-bit"
+      name      = "fluent_bit"
       image     = nonsensitive(data.aws_ssm_parameter.fluentbit.value)
       cpu       = 512
       memory    = 1024
@@ -57,17 +133,30 @@ resource "aws_ecs_task_definition" "bazel-remote-task-def" {
     {
       name      = local.container_name
       image     = "buchgr/bazel-remote-cache:v2.5.0"
+      command   = ["--max_size", local.bazel_remote_max_size]
       cpu       = 512
       memory    = 1024
       essential = true
+      user      = "1000:1000"
+      mountPoints = [{
+        // `/data` is the default dir path bazel-remote
+        // uses for writing the cache entries.
+        // To change it, add the `--dir` flag
+        // in the `command` property above,
+        // as well as modifying the path
+        // here.
+        containerPath = "/data"
+        readOnly      = false
+        sourceVolume  = local.configured_volume_name
+      }]
       portMappings = [
         {
           containerPort = local.container_port
-          hostPort      = 80
+          hostPort      = local.container_port
         }
       ]
       dependsOn = [{
-        containerName = "fluent-bit"
+        containerName = "fluent_bit"
         condition     = "START"
       }]
     }
@@ -76,21 +165,23 @@ resource "aws_ecs_task_definition" "bazel-remote-task-def" {
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
 
-  volume {
-    name                = "bazel-remote-cache-ebs-volume"
-    configure_at_launch = true
-  }
+  task_role_arn      = aws_iam_role.tasks.arn
+  execution_role_arn = aws_iam_role.task_exec.arn
 
-  placement_constraints {
-    type       = "memberOf"
-    expression = "attribute:ecs.availability-zone in [us-west-2a, us-west-2b]"
+  volume {
+    name                = local.configured_volume_name
+    configure_at_launch = true
   }
 
   tags = local.tags
 }
 
-resource "aws_security_group" "ecs-security-group" {
-  name_prefix = "ecs-sg"
+################################################################################
+# Service
+################################################################################
+
+resource "aws_security_group" "ecs_security_group" {
+  name_prefix = "ecs_sg"
   description = "Security group for ECS services"
   vpc_id      = module.vpc.vpc_id
 
@@ -101,9 +192,9 @@ resource "aws_security_group" "ecs-security-group" {
   tags = local.tags
 }
 
-resource "aws_vpc_security_group_ingress_rule" "alb-ingress" {
+resource "aws_vpc_security_group_ingress_rule" "alb_ingress" {
   description       = "Allow ALB ingress to ECS service."
-  security_group_id = aws_security_group.ecs-security-group.id
+  security_group_id = aws_security_group.ecs_security_group.id
 
   referenced_security_group_id = module.alb.security_group_id
   from_port                    = local.container_port
@@ -111,17 +202,15 @@ resource "aws_vpc_security_group_ingress_rule" "alb-ingress" {
   ip_protocol                  = "tcp"
 }
 
-resource "aws_vpc_security_group_egress_rule" "egress-all" {
-  security_group_id = aws_security_group.example.id
+resource "aws_vpc_security_group_egress_rule" "egress_all" {
+  security_group_id = aws_security_group.ecs_security_group.id
 
   cidr_ipv4   = "0.0.0.0/0"
-  from_port   = 0
-  to_port     = 0
   ip_protocol = "-1"
 }
 
-resource "aws_iam_role" "managed-ebs-role" {
-  name_prefix = "managed-ebs-role"
+resource "aws_iam_role" "managed_ebs_role" {
+  name_prefix = "managed_ebs_role"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -141,24 +230,19 @@ resource "aws_iam_role" "managed-ebs-role" {
   tags                  = local.tags
 }
 
-resource "aws_iam_role_policy_attachment" "managed-ebs-role-policy-attach" {
-  role       = aws_iam_role.managed-ebs-role.name
+resource "aws_iam_role_policy_attachment" "managed_ebs_role_policy_attach" {
+  role       = aws_iam_role.managed_ebs_role.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSInfrastructureRolePolicyForVolumes"
 }
 
-resource "aws_ecs_service" "bazel-remote" {
-  name            = "bazel-remote"
+resource "aws_ecs_service" "bazel_remote" {
+  name            = local.cluster_name
   cluster         = module.ecs_cluster.id
-  task_definition = aws_ecs_task_definition.bazel-remote-task-def.arn
+  task_definition = aws_ecs_task_definition.bazel_remote_task_def.arn
   desired_count   = 1
-  depends_on      = [aws_vpc_security_group_ingress_rule.alb-ingress, aws_vpc_security_group_egress_rule.egress-all, aws_iam_role_policy_attachment.managed-ebs-role-policy-attach]
+  depends_on      = [aws_vpc_security_group_ingress_rule.alb_ingress, aws_vpc_security_group_egress_rule.egress_all, aws_iam_role.managed_ebs_role, aws_iam_role_policy_attachment.managed_ebs_role_policy_attach]
 
   enable_execute_command = true
-
-  ordered_placement_strategy {
-    type  = "binpack"
-    field = "cpu"
-  }
 
   load_balancer {
     target_group_arn = module.alb.target_groups["ecs"].arn
@@ -166,25 +250,20 @@ resource "aws_ecs_service" "bazel-remote" {
     container_port   = local.container_port
   }
 
-  placement_constraints {
-    type       = "memberOf"
-    expression = "attribute:ecs.availability-zone in [us-west-2a, us-west-2b]"
-  }
-
   network_configuration {
     subnets         = module.vpc.private_subnets
-    security_groups = [aws_security_group.ecs-security-group.id]
+    security_groups = [aws_security_group.ecs_security_group.id]
   }
 
   volume_configuration {
-    name = "bazel-remote-cache-ebs-volume"
+    name = local.configured_volume_name
     managed_ebs_volume {
-      role_arn   = aws_iam_role.managed-ebs-role.arn
+      role_arn   = aws_iam_role.managed_ebs_role.arn
       encrypted  = true
-      size_in_gb = 10
+      size_in_gb = local.provisioned_ebs_volume_size
       tag_specifications {
         resource_type  = "volume"
-        propagate_tags = true
+        propagate_tags = "SERVICE"
       }
     }
   }
@@ -203,15 +282,14 @@ module "alb" {
   source  = "terraform-aws-modules/alb/aws"
   version = "~> 9.0"
 
-  name = local.name
+  name = local.cluster_name
 
   load_balancer_type = "application"
 
   vpc_id  = module.vpc.vpc_id
   subnets = module.vpc.public_subnets
 
-  # For example only
-  enable_deletion_protection = false
+  enable_deletion_protection = local.enable_alb_deletion_protection
 
   # Security Group
   security_group_ingress_rules = {
@@ -276,7 +354,7 @@ module "vpc" {
   source  = "terraform-aws-modules/vpc/aws"
   version = "5.19.0"
 
-  name = local.name
+  name = local.cluster_name
   cidr = local.vpc_cidr
 
   azs             = local.azs
