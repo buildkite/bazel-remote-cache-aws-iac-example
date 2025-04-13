@@ -12,7 +12,7 @@ locals {
   azs      = slice(data.aws_availability_zones.available.names, 0, 3)
 
   container_name = "bazel-remote"
-  container_port = 3000
+  container_port = 8080
 
   tags = {
     Name = local.name
@@ -32,13 +32,7 @@ module "ecs_cluster" {
   fargate_capacity_providers = {
     FARGATE = {
       default_capacity_provider_strategy = {
-        weight = 50
-        base   = 20
-      }
-    }
-    FARGATE_SPOT = {
-      default_capacity_provider_strategy = {
-        weight = 50
+        weight = 100
       }
     }
   }
@@ -50,184 +44,152 @@ module "ecs_cluster" {
 # Service
 ################################################################################
 
-module "ecs_service" {
-  source = "terraform-aws-modules/ecs/aws//modules/service"
-
-  name        = local.name
-  cluster_arn = module.ecs_cluster.arn
-
-  cpu    = 1024
-  memory = 4096
-
-  # Enables ECS Exec
-  enable_execute_command = true
-
-  # Container definition(s)
-  container_definitions = {
-
-    fluent-bit = {
-      cpu       = 512
-      memory    = 1024
-      essential = true
+resource "aws_ecs_task_definition" "bazel-remote-task-def" {
+  family = "bazel-remote"
+  container_definitions = jsonencode([
+    {
+      name      = "fluent-bit"
       image     = nonsensitive(data.aws_ssm_parameter.fluentbit.value)
-      firelens_configuration = {
-        type = "fluentbit"
-      }
-      memory_reservation = 50
-      user               = "0"
-    }
-
-    (local.container_name) = {
       cpu       = 512
       memory    = 1024
       essential = true
-      image     = "public.ecr.aws/aws-containers/ecsdemo-frontend:776fd50"
-      port_mappings = [
+    },
+    {
+      name      = local.container_name
+      image     = "buchgr/bazel-remote-cache:v2.5.0"
+      cpu       = 512
+      memory    = 1024
+      essential = true
+      portMappings = [
         {
-          name          = local.container_name
           containerPort = local.container_port
-          hostPort      = local.container_port
-          protocol      = "tcp"
+          hostPort      = 80
         }
       ]
-
-      # Example image used requires access to write to root filesystem
-      readonly_root_filesystem = false
-
-      dependencies = [{
+      dependsOn = [{
         containerName = "fluent-bit"
         condition     = "START"
       }]
-
-      enable_cloudwatch_logging = false
-      log_configuration = {
-        logDriver = "awsfirelens"
-        options = {
-          Name                    = "firehose"
-          region                  = local.region
-          delivery_stream         = "my-stream"
-          log-driver-buffer-limit = "2097152"
-        }
-      }
-
-      linux_parameters = {
-        capabilities = {
-          add = []
-          drop = [
-            "NET_RAW"
-          ]
-        }
-      }
-
-      # Not required for fluent-bit, just an example
-      volumes_from = [{
-        sourceContainer = "fluent-bit"
-        readOnly        = false
-      }]
-
-      memory_reservation = 100
     }
+  ])
+
+  requires_compatibilities = ["FARGATE"]
+  network_mode             = "awsvpc"
+
+  volume {
+    name                = "bazel-remote-cache-ebs-volume"
+    configure_at_launch = true
   }
 
-  service_connect_configuration = {
-    namespace = aws_service_discovery_http_namespace.this.arn
-    service = {
-      client_alias = {
-        port     = local.container_port
-        dns_name = local.container_name
-      }
-      port_name      = local.container_name
-      discovery_name = local.container_name
-    }
-  }
-
-  load_balancer = {
-    service = {
-      target_group_arn = module.alb.target_groups["ex_ecs"].arn
-      container_name   = local.container_name
-      container_port   = local.container_port
-    }
-  }
-
-  subnet_ids = module.vpc.private_subnets
-  security_group_rules = {
-    alb_ingress_3000 = {
-      type                     = "ingress"
-      from_port                = local.container_port
-      to_port                  = local.container_port
-      protocol                 = "tcp"
-      description              = "Service port"
-      source_security_group_id = module.alb.security_group_id
-    }
-    egress_all = {
-      type        = "egress"
-      from_port   = 0
-      to_port     = 0
-      protocol    = "-1"
-      cidr_blocks = ["0.0.0.0/0"]
-    }
-  }
-
-  service_tags = {
-    "ServiceTag" = "Tag on service level"
+  placement_constraints {
+    type       = "memberOf"
+    expression = "attribute:ecs.availability-zone in [us-west-2a, us-west-2b]"
   }
 
   tags = local.tags
 }
 
-################################################################################
-# Standalone Task Definition (w/o Service)
-################################################################################
+resource "aws_security_group" "ecs-security-group" {
+  name_prefix = "ecs-sg"
+  description = "Security group for ECS services"
+  vpc_id      = module.vpc.vpc_id
 
-module "ecs_task_definition" {
-  source = "terraform-aws-modules/ecs/aws//modules/service"
-
-  # Service
-  name           = "${local.name}-standalone"
-  cluster_arn    = module.ecs_cluster.arn
-  create_service = false
-
-  # Task Definition
-  volume = {
-    ex-vol = {}
-  }
-
-  runtime_platform = {
-    cpu_architecture        = "ARM64"
-    operating_system_family = "LINUX"
-  }
-
-  # Container definition(s)
-  container_definitions = {
-    al2023 = {
-      image = "public.ecr.aws/amazonlinux/amazonlinux:2023-minimal"
-
-      mount_points = [
-        {
-          sourceVolume  = "ex-vol",
-          containerPath = "/var/www/ex-vol"
-        }
-      ]
-
-      command    = ["echo hello world"]
-      entrypoint = ["/usr/bin/sh", "-c"]
-    }
-  }
-
-  subnet_ids = module.vpc.private_subnets
-
-  security_group_rules = {
-    egress_all = {
-      type        = "egress"
-      from_port   = 0
-      to_port     = 0
-      protocol    = "-1"
-      cidr_blocks = ["0.0.0.0/0"]
-    }
+  lifecycle {
+    create_before_destroy = true
   }
 
   tags = local.tags
 }
+
+resource "aws_vpc_security_group_ingress_rule" "alb-ingress" {
+  description       = "Allow ALB ingress to ECS service."
+  security_group_id = aws_security_group.ecs-security-group.id
+
+  referenced_security_group_id = module.alb.security_group_id
+  from_port                    = local.container_port
+  to_port                      = local.container_port
+  ip_protocol                  = "tcp"
+}
+
+resource "aws_vpc_security_group_egress_rule" "egress-all" {
+  security_group_id = aws_security_group.example.id
+
+  cidr_ipv4   = "0.0.0.0/0"
+  from_port   = 0
+  to_port     = 0
+  ip_protocol = "-1"
+}
+
+resource "aws_iam_role" "managed-ebs-role" {
+  name_prefix = "managed-ebs-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Action = "sts:AssumeRole"
+        Effect = "Allow"
+        Sid    = "AllowAccessToECSForInfrastructureManagement"
+        Principal = {
+          Service = "ecs.amazonaws.com"
+        }
+      },
+    ]
+  })
+
+  force_detach_policies = true
+  tags                  = local.tags
+}
+
+resource "aws_iam_role_policy_attachment" "managed-ebs-role-policy-attach" {
+  role       = aws_iam_role.managed-ebs-role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSInfrastructureRolePolicyForVolumes"
+}
+
+resource "aws_ecs_service" "bazel-remote" {
+  name            = "bazel-remote"
+  cluster         = module.ecs_cluster.id
+  task_definition = aws_ecs_task_definition.bazel-remote-task-def.arn
+  desired_count   = 1
+  depends_on      = [aws_vpc_security_group_ingress_rule.alb-ingress, aws_vpc_security_group_egress_rule.egress-all, aws_iam_role_policy_attachment.managed-ebs-role-policy-attach]
+
+  enable_execute_command = true
+
+  ordered_placement_strategy {
+    type  = "binpack"
+    field = "cpu"
+  }
+
+  load_balancer {
+    target_group_arn = module.alb.target_groups["ecs"].arn
+    container_name   = local.container_name
+    container_port   = local.container_port
+  }
+
+  placement_constraints {
+    type       = "memberOf"
+    expression = "attribute:ecs.availability-zone in [us-west-2a, us-west-2b]"
+  }
+
+  network_configuration {
+    subnets         = module.vpc.private_subnets
+    security_groups = [aws_security_group.ecs-security-group.id]
+  }
+
+  volume_configuration {
+    name = "bazel-remote-cache-ebs-volume"
+    managed_ebs_volume {
+      role_arn   = aws_iam_role.managed-ebs-role.arn
+      encrypted  = true
+      size_in_gb = 10
+      tag_specifications {
+        resource_type  = "volume"
+        propagate_tags = true
+      }
+    }
+  }
+}
+
 
 ################################################################################
 # Supporting Resources
@@ -235,12 +197,6 @@ module "ecs_task_definition" {
 
 data "aws_ssm_parameter" "fluentbit" {
   name = "/aws/service/aws-for-fluent-bit/stable"
-}
-
-resource "aws_service_discovery_http_namespace" "this" {
-  name        = local.name
-  description = "CloudMap namespace for ${local.name}"
-  tags        = local.tags
 }
 
 module "alb" {
@@ -279,13 +235,16 @@ module "alb" {
       protocol = "HTTP"
 
       forward = {
-        target_group_key = "ex_ecs"
+        // The name of this key needs to match the key
+        // of the target group definition to use from
+        // below.
+        target_group_key = "ecs"
       }
     }
   }
 
   target_groups = {
-    ex_ecs = {
+    ecs = {
       backend_protocol                  = "HTTP"
       backend_port                      = local.container_port
       target_type                       = "ip"
@@ -315,7 +274,7 @@ module "alb" {
 
 module "vpc" {
   source  = "terraform-aws-modules/vpc/aws"
-  version = "~> 5.0"
+  version = "5.19.0"
 
   name = local.name
   cidr = local.vpc_cidr
