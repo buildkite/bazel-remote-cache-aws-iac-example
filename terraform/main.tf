@@ -67,6 +67,16 @@ data "aws_iam_policy_document" "task_exec_assume" {
   }
 }
 
+data "aws_iam_policy_document" "task_exec_logs" {
+  statement {
+    sid = "Logs"
+    actions = [
+      "logs:CreateLogGroup",
+    ]
+    resources = ["*"]
+  }
+}
+
 resource "aws_iam_role" "task_exec" {
   name_prefix = "task_exec"
   description = "Task execution role for ${local.cluster_name}"
@@ -80,6 +90,18 @@ resource "aws_iam_role" "task_exec" {
 resource "aws_iam_role_policy_attachment" "task_exec" {
   role       = aws_iam_role.task_exec.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+resource "aws_iam_policy" "task_exec_logs_policy" {
+  name_prefix = "task_exec_logs_policy"
+  description = "IAM policy for ECS container agent to allow CloudWatch access"
+  policy      = data.aws_iam_policy_document.task_exec_logs.json
+  tags        = local.tags
+}
+
+resource "aws_iam_role_policy_attachment" "cloudwatch_task_exec" {
+  role       = aws_iam_role.task_exec.name
+  policy_arn = aws_iam_policy.task_exec_logs_policy.arn
 }
 
 data "aws_iam_policy_document" "tasks_assume_role" {
@@ -107,6 +129,25 @@ data "aws_iam_policy_document" "tasks_assume_role" {
   }
 }
 
+data "aws_iam_policy_document" "task_logs" {
+  statement {
+    sid = "Logs"
+    actions = [
+      "logs:CreateLogStream",
+      "logs:CreateLogGroup",
+      "logs:PutLogEvents"
+    ]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_policy" "task_logs_policy" {
+  name_prefix = "task_logs_policy"
+  description = "IAM policy to grant FluentBit container CloudWatch access"
+  policy      = data.aws_iam_policy_document.task_logs.json
+  tags        = local.tags
+}
+
 resource "aws_iam_role" "tasks" {
   name_prefix = "task-role"
   description = "Task role for ${local.cluster_name}"
@@ -117,6 +158,11 @@ resource "aws_iam_role" "tasks" {
   tags = local.tags
 }
 
+resource "aws_iam_role_policy_attachment" "cloudwatch_task_attach" {
+  role       = aws_iam_role.tasks.name
+  policy_arn = aws_iam_policy.task_logs_policy.arn
+}
+
 resource "aws_ecs_task_definition" "bazel_remote_task_def" {
   family = "bazel_remote"
   cpu    = 1024
@@ -124,20 +170,47 @@ resource "aws_ecs_task_definition" "bazel_remote_task_def" {
 
   container_definitions = jsonencode([
     {
-      name      = "fluent_bit"
-      image     = nonsensitive(data.aws_ssm_parameter.fluentbit.value)
-      cpu       = 512
-      memory    = 1024
-      essential = true
+      name              = "fluent_bit"
+      image             = nonsensitive(data.aws_ssm_parameter.fluentbit.value)
+      cpu               = 512
+      memoryReservation = 50
+      essential         = true
+      user              = "0"
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = "/ecs/ecs-aws-firelens-sidecar-container"
+          "mode"                  = "non-blocking"
+          "awslogs-create-group"  = "true"
+          "max-buffer-size"       = "25m"
+          "awslogs-region"        = local.region
+          "awslogs-stream-prefix" = "firelens"
+        }
+      }
+      firelensConfiguration = {
+        type = "fluentbit"
+      }
     },
     {
-      name      = local.container_name
-      image     = "buchgr/bazel-remote-cache:v2.5.0"
-      command   = ["--max_size", local.bazel_remote_max_size]
-      cpu       = 512
-      memory    = 1024
-      essential = true
-      user      = "1000:1000"
+      name              = local.container_name
+      image             = "quay.io/bazel-remote/bazel-remote:v2.5.1"
+      command           = ["--max_size", local.bazel_remote_max_size]
+      cpu               = 512
+      memoryReservation = 100
+      essential         = true
+      user              = "0"
+      logConfiguration = {
+        logDriver = "awsfirelens",
+        options = {
+          "Name"   = "cloudwatch_logs"
+          "region" = local.region
+          "log_key" : "log",
+          "log_group_name" : "/ecs/containerinsights/clusters/${local.cluster_name}/containers/${local.container_name}",
+          "auto_create_group" : "true",
+          "log_stream_name" : local.container_name,
+          "log_stream_template" : "$TaskID",
+        }
+      }
       mountPoints = [{
         // `/data` is the default dir path bazel-remote
         // uses for writing the cache entries.
@@ -153,6 +226,10 @@ resource "aws_ecs_task_definition" "bazel_remote_task_def" {
         {
           containerPort = local.container_port
           hostPort      = local.container_port
+        },
+        {
+          containerPort = 9092
+          hostPort      = 9092
         }
       ]
       dependsOn = [{
@@ -244,6 +321,12 @@ resource "aws_ecs_service" "bazel_remote" {
 
   enable_execute_command = true
 
+  capacity_provider_strategy {
+    base              = 0
+    capacity_provider = "FARGATE"
+    weight            = 100
+  }
+
   load_balancer {
     target_group_arn = module.alb.target_groups["ecs"].arn
     container_name   = local.container_name
@@ -267,6 +350,8 @@ resource "aws_ecs_service" "bazel_remote" {
       }
     }
   }
+
+  wait_for_steady_state = true
 }
 
 
@@ -330,11 +415,14 @@ module "alb" {
       load_balancing_cross_zone_enabled = true
 
       health_check = {
-        enabled             = true
-        healthy_threshold   = 5
-        interval            = 30
-        matcher             = "200"
-        path                = "/"
+        enabled           = true
+        healthy_threshold = 5
+        interval          = 30
+        matcher           = "200"
+        // A special endpoint path that points to an empty blog
+        // that will always return a 200 OK.
+        // https://github.com/buchgr/bazel-remote?tab=readme-ov-file#useful-endpoints
+        path                = "/cas/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         port                = "traffic-port"
         protocol            = "HTTP"
         timeout             = 5
