@@ -202,13 +202,13 @@ resource "aws_ecs_task_definition" "bazel_remote_task_def" {
       logConfiguration = {
         logDriver = "awsfirelens",
         options = {
-          "Name"   = "cloudwatch_logs"
-          "region" = local.region
-          "log_key" : "log",
-          "log_group_name" : "/ecs/containerinsights/clusters/${local.cluster_name}/containers/${local.container_name}",
-          "auto_create_group" : "true",
-          "log_stream_name" : local.container_name,
-          "log_stream_template" : "$TaskID",
+          "Name"                = "cloudwatch_logs"
+          "region"              = local.region
+          "log_key"             = "log",
+          "log_group_name"      = "/ecs/containerinsights/clusters/${local.cluster_name}/containers/${local.container_name}",
+          "auto_create_group"   = "true",
+          "log_stream_name"     = local.container_name,
+          "log_stream_template" = "$TaskID",
         }
       }
       mountPoints = [{
