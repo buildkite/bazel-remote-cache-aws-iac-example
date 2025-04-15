@@ -1,13 +1,10 @@
 package main
 
 import (
-	"fmt"
-
 	"github.com/pulumi/pulumi-aws/sdk/v6/go/aws"
 	"github.com/pulumi/pulumi-aws/sdk/v6/go/aws/ec2"
 	"github.com/pulumi/pulumi-aws/sdk/v6/go/aws/ecs"
 	"github.com/pulumi/pulumi-aws/sdk/v6/go/aws/iam"
-	elb "github.com/pulumi/pulumi-aws/sdk/v6/go/aws/lb"
 	"github.com/pulumi/pulumi-aws/sdk/v6/go/aws/ssm"
 	awsVpc "github.com/pulumi/pulumi-aws/sdk/v6/go/aws/vpc"
 	awsx "github.com/pulumi/pulumi-awsx/sdk/v2/go/awsx/ec2"
@@ -20,67 +17,6 @@ const (
 	volumeName                 = "ebs-volume"
 	containerPort              = 8080
 )
-
-func createRoleWithAssumeRolePolicy(ctx *pulumi.Context, resourceName, sid, service string, tags pulumi.StringMap) (*iam.Role, error) {
-	role, err := iam.NewRole(ctx, resourceName, &iam.RoleArgs{
-		ForceDetachPolicies: pulumi.BoolPtr(true),
-		AssumeRolePolicy: iam.GetPolicyDocumentOutput(ctx, iam.GetPolicyDocumentOutputArgs{
-			Version: pulumi.StringPtr("2012-10-17"),
-			Statements: iam.GetPolicyDocumentStatementArray{
-				iam.GetPolicyDocumentStatementArgs{
-					Sid:     pulumi.StringPtr(sid),
-					Actions: pulumi.StringArray{pulumi.String("sts:AssumeRole")},
-					Effect:  pulumi.StringPtr("Allow"),
-					Principals: iam.GetPolicyDocumentStatementPrincipalArray{
-						iam.GetPolicyDocumentStatementPrincipalArgs{
-							Type:        pulumi.String("Service"),
-							Identifiers: pulumi.StringArray{pulumi.String(service)},
-						},
-					},
-				},
-			},
-		}).Json(),
-		Tags: tags,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return role, nil
-}
-
-func createAndAttachPolicy(ctx *pulumi.Context, defaultTags pulumi.StringMap, roleName pulumi.StringOutput, sid, resourceName string, actions pulumi.StringArray) (*iam.Policy, error) {
-	// Create an IAM policy to let fluent-bit write to
-	// CloudWatch.
-	policyDoc := iam.GetPolicyDocumentOutput(ctx, iam.GetPolicyDocumentOutputArgs{
-		Version: pulumi.StringPtr("2012-10-17"),
-		Statements: iam.GetPolicyDocumentStatementArray{
-			iam.GetPolicyDocumentStatementArgs{
-				Sid:       pulumi.StringPtr(sid),
-				Effect:    pulumi.StringPtr("Allow"),
-				Actions:   actions,
-				Resources: pulumi.StringArray{pulumi.String("*")},
-			},
-		},
-	})
-
-	policy, err := iam.NewPolicy(ctx, resourceName, &iam.PolicyArgs{
-		NamePrefix:  pulumi.StringPtr(resourceName),
-		Description: pulumi.StringPtr("IAM policy to grant FluentBit container CloudWatch access"),
-		Policy:      policyDoc.Json(),
-		Tags:        defaultTags,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	_, err = iam.NewPolicyAttachment(ctx, fmt.Sprintf("%s-attach", resourceName), &iam.PolicyAttachmentArgs{
-		PolicyArn: policy.Arn,
-		Roles:     pulumi.Array{roleName},
-	})
-
-	return policy, err
-}
 
 func main() {
 	pulumi.Run(func(ctx *pulumi.Context) error {
@@ -106,30 +42,6 @@ func main() {
 			return err
 		}
 
-		// Create a SecurityGroup that permits HTTP ingress and unrestricted egress.
-		webSg, err := ec2.NewSecurityGroup(ctx, "web-sg", &ec2.SecurityGroupArgs{
-			VpcId: vpc.VpcId,
-			Egress: ec2.SecurityGroupEgressArray{
-				ec2.SecurityGroupEgressArgs{
-					Protocol:   pulumi.String("-1"),
-					FromPort:   pulumi.Int(0),
-					ToPort:     pulumi.Int(0),
-					CidrBlocks: pulumi.StringArray{pulumi.String("0.0.0.0/0")},
-				},
-			},
-			Ingress: ec2.SecurityGroupIngressArray{
-				ec2.SecurityGroupIngressArgs{
-					Protocol:   pulumi.String("tcp"),
-					FromPort:   pulumi.Int(80),
-					ToPort:     pulumi.Int(80),
-					CidrBlocks: pulumi.StringArray{pulumi.String("0.0.0.0/0")},
-				},
-			},
-		})
-		if err != nil {
-			return err
-		}
-
 		// Create an ECS cluster to run a container-based service.
 		cluster, err := ecs.NewCluster(ctx, "app-cluster", &ecs.ClusterArgs{
 			Tags: defaultTags,
@@ -144,50 +56,7 @@ func main() {
 			return err
 		}
 
-		// Create a load balancer to listen for HTTP traffic on port 80.
-		webLb, err := elb.NewLoadBalancer(ctx, "web-lb", &elb.LoadBalancerArgs{
-			Subnets:        vpc.PublicSubnetIds,
-			SecurityGroups: pulumi.StringArray{webSg.ID().ToStringOutput()},
-			Tags:           defaultTags,
-		})
-		if err != nil {
-			return err
-		}
-		webTg, err := elb.NewTargetGroup(ctx, "web-tg", &elb.TargetGroupArgs{
-			Port:       pulumi.Int(containerPort),
-			Protocol:   pulumi.String("HTTP"),
-			TargetType: pulumi.String("ip"),
-			VpcId:      vpc.VpcId,
-			HealthCheck: elb.TargetGroupHealthCheckPtr(&elb.TargetGroupHealthCheckArgs{
-				Enabled:            pulumi.BoolPtr(true),
-				HealthyThreshold:   pulumi.IntPtr(5),
-				UnhealthyThreshold: pulumi.IntPtr(2),
-				Interval:           pulumi.IntPtr(30),
-				Matcher:            pulumi.StringPtr("200"),
-				// A special endpoint path that points to an empty blog
-				// that will always return a 200 OK.
-				// https://github.com/buchgr/bazel-remote?tab=readme-ov-file#useful-endpoints
-				Path:     pulumi.StringPtr("/cas/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-				Port:     pulumi.StringPtr("traffic-port"),
-				Protocol: pulumi.StringPtr("HTTP"),
-				Timeout:  pulumi.IntPtr(5),
-			}).ToTargetGroupHealthCheckPtrOutput(),
-			Tags: defaultTags,
-		})
-		if err != nil {
-			return err
-		}
-		webListener, err := elb.NewListener(ctx, "web-listener", &elb.ListenerArgs{
-			LoadBalancerArn: webLb.Arn,
-			Port:            pulumi.Int(80),
-			DefaultActions: elb.ListenerDefaultActionArray{
-				elb.ListenerDefaultActionArgs{
-					Type:           pulumi.String("forward"),
-					TargetGroupArn: webTg.Arn,
-				},
-			},
-			Tags: defaultTags,
-		})
+		loadBalancer, err := createAlbAndListener(ctx, vpc, defaultTags)
 		if err != nil {
 			return err
 		}
@@ -366,7 +235,7 @@ func main() {
 			FromPort:                  pulumi.Int(containerPort),
 			IpProtocol:                pulumi.String("tcp"),
 			ToPort:                    pulumi.Int(containerPort),
-			ReferencedSecurityGroupId: webSg.ID(),
+			ReferencedSecurityGroupId: loadBalancer.SecurityGroup.ID(),
 			Tags:                      defaultTags,
 		})
 		if err != nil {
@@ -417,19 +286,19 @@ func main() {
 			},
 			LoadBalancers: ecs.ServiceLoadBalancerArray{
 				ecs.ServiceLoadBalancerArgs{
-					TargetGroupArn: webTg.Arn,
+					TargetGroupArn: loadBalancer.TargetGroup.Arn,
 					ContainerName:  pulumi.String("bazel_remote"),
 					ContainerPort:  pulumi.Int(containerPort),
 				},
 			},
 			Tags: defaultTags,
-		}, pulumi.DependsOn([]pulumi.Resource{webListener}))
+		}, pulumi.DependsOn([]pulumi.Resource{loadBalancer.Listener}))
 		if err != nil {
 			return err
 		}
 
 		// Export the resulting web address.
-		ctx.Export("url", webLb.DnsName)
+		ctx.Export("url", loadBalancer.Elb.DnsName)
 		return nil
 	})
 }
