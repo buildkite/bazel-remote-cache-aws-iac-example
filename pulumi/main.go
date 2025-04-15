@@ -56,6 +56,18 @@ func main() {
 			return err
 		}
 
+		ecs.NewClusterCapacityProviders(ctx, "ecs-capacity-provider", &ecs.ClusterCapacityProvidersArgs{
+			ClusterName:       cluster.Name,
+			CapacityProviders: pulumi.StringArray{pulumi.String("FARGATE")},
+			DefaultCapacityProviderStrategies: ecs.ClusterCapacityProvidersDefaultCapacityProviderStrategyArray{
+				ecs.ClusterCapacityProvidersDefaultCapacityProviderStrategyArgs{
+					Base:             pulumi.IntPtr(0),
+					CapacityProvider: pulumi.String("FARGATE"),
+					Weight:           pulumi.IntPtr(100),
+				},
+			},
+		})
+
 		loadBalancer, err := createAlbAndListener(ctx, vpc, defaultTags)
 		if err != nil {
 			return err
