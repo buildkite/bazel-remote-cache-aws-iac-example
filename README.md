@@ -11,3 +11,4 @@ Both the Terraform and Pulumi versions do the same thing:
   - AWS Firelens using FluentBit sidecar container definition
   - Load balancer target group attachment
   - Security group for access to `bazel-remote`
+  - EBS volume managed by ECS
