@@ -310,7 +310,7 @@ func main() {
 		}
 
 		// Export the resulting web address.
-		ctx.Export("url", loadBalancer.Elb.DnsName)
+		ctx.Export("dnsName", loadBalancer.Elb.DnsName)
 		return nil
 	})
 }
